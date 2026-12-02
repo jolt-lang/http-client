@@ -36,3 +36,19 @@
               cands (if (string? c) [c] c)]
           (is (seq cands) (str "no " plat " candidates — load-natives! searches for nothing")))))))
 
+
+(deftest tls-openssl-candidates-match-jolt-crypto
+  ;; jolt.http.tls re-loads OpenSSL so its bindings resolve against one
+  ;; implementation. Its candidates must be jolt-crypto's: OpenSSL 3 only
+  ;; (crypto binds 3-only functions, so a 1.1 libssl here would pair with a 3
+  ;; libcrypto there), never Apple's /usr/lib/libcrypto.dylib stub or a bare
+  ;; unversioned dylib name dyld maps to it (it aborts the process), and a
+  ;; Windows key, since a platform with no candidates loads nothing.
+  (require 'jolt.http.tls)
+  (let [by-plat @(resolve 'jolt.http.tls/openssl-candidates-by-platform)]
+    (doseq [plat platforms, lib [:crypto :ssl]]
+      (testing (str (name lib) " on " (name plat))
+        (let [cands (get-in by-plat [plat lib])]
+          (is (seq cands))
+          (doseq [c cands]
+            (is (not (re-find #"\.so\.1\.1$|^/usr/lib/|^lib(crypto|ssl)\.dylib$" c)) c)))))))
