@@ -281,9 +281,8 @@ leaves an arriving body alone.
   longer ships a libz shim of its own. (The earlier floor, 0.8.1, was
   `java.util.concurrent`'s executor interfaces, which
   `babashka.http-client`'s `->Executor` needs.)
-- OpenSSL (`libssl`/`libcrypto`) for https. `KeyStore` needs OpenSSL 3.0 or
-  later: writing a trusted certificate entry uses `PKCS12_add1_attr_by_txt`,
-  which the OpenSSL manual (PKCS12_add1_attr_by_NID(3)) says 3.0 added.
+- OpenSSL 3 (`libssl`/`libcrypto`) for https. jolt-crypto binds functions
+  only OpenSSL 3 has and no longer looks for the 1.1 libraries.
 
 ## Server-sent events
 

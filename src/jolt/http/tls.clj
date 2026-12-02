@@ -30,18 +30,30 @@
 ;; point the bindings below resolve, which makes this namespace independent of
 ;; who loaded what first. load-shared-object on an already-loaded object is cheap
 ;; and does not duplicate it. The candidate lists mirror jolt-lang/jolt-crypto's
-;; :jolt/native, homebrew before /usr/lib, so the OpenSSL build is preferred and
-;; the system LibreSSL is only a last resort.
+;; :jolt/native: OpenSSL 3 only (crypto binds functions only 3 has, so a 1.1
+;; libssl here would pair with its 3 libcrypto), and on macOS never
+;; /usr/lib/libcrypto.dylib or a bare unversioned name dyld maps to it, which is
+;; Apple's stub and aborts the process that opens it.
+(def openssl-candidates-by-platform
+  {:darwin  {:crypto ["/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"
+                      "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"
+                      "/opt/local/lib/libcrypto.3.dylib"
+                      "libcrypto.3.dylib"]
+             :ssl    ["/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
+                      "/usr/local/opt/openssl@3/lib/libssl.3.dylib"
+                      "/opt/local/lib/libssl.3.dylib"
+                      "libssl.3.dylib"]}
+   :linux   {:crypto ["libcrypto.so.3" "libcrypto.so"]
+             :ssl    ["libssl.so.3" "libssl.so"]}
+   :windows {:crypto ["libcrypto-3-x64.dll" "libcrypto-3.dll" "libcrypto.dll"]
+             :ssl    ["libssl-3-x64.dll" "libssl-3.dll" "libssl.dll"]}})
+
 (def ^:private openssl-candidates
-  (if (str/includes? (str/lower-case (or (System/getProperty "os.name") "")) "mac")
-    {:crypto ["/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib"
-              "/usr/local/opt/openssl@3/lib/libcrypto.dylib"
-              "libcrypto.dylib" "/usr/lib/libcrypto.dylib"]
-     :ssl    ["/opt/homebrew/opt/openssl@3/lib/libssl.dylib"
-              "/usr/local/opt/openssl@3/lib/libssl.dylib"
-              "libssl.dylib" "/usr/lib/libssl.dylib"]}
-    {:crypto ["libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so"]
-     :ssl    ["libssl.so.3" "libssl.so.1.1" "libssl.so"]}))
+  (let [os (str/lower-case (or (System/getProperty "os.name") ""))]
+    (openssl-candidates-by-platform
+     (cond (str/includes? os "mac") :darwin
+           (str/includes? os "windows") :windows
+           :else :linux))))
 
 (defn- load-first! [candidates]
   (some (fn [path]
