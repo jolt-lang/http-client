@@ -88,8 +88,8 @@
         {:git/url "https://github.com/clj-commons/clj-http-lite"
          :git/sha "5bc2a98969b4926d090787baf9297fd73cea42d0"}
         jolt-lang/jolt-crypto {:git/url "https://github.com/jolt-lang/crypto"
-                               :git/tag "v0.5.0"
-                               :git/sha "94b981cd0ece72d959140d105f4964065f27a4c7"}}
+                               :git/tag "v0.6.0"
+                               :git/sha "98928b65d5a5ed2d643bf5b90e0abf4eeb881b44"}}
 
  ;; libc (BSD sockets, the running process's symbols); libssl/libcrypto come
  ;; from jolt-crypto, loaded before these namespaces so the foreign-fn bindings
