@@ -1,5 +1,10 @@
 name: tests
-on: [push, pull_request]
+on:
+  # Branch pushes only: a version tag runs these checks through release.yml.
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
 # CI runs against jolt's nightly build (release tag vnightly, the rolling build
 # of jolt's main), so a jolt change that breaks this library shows up the day it
 # lands rather than at the next release, and against the declared floor,
