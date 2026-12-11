@@ -233,7 +233,10 @@
 
 ;; a port per test: these servers hold connections open by design, so one test's
 ;; sockets must not still be established when the next one binds
-(def ^:private pool-ports (atom 18150))
+;; Each pool test takes the next port. The range starts at 18200 so it has a
+;; hundred ports to itself: from 18150 it ran into sse_test's fixed 18160 once
+;; the pool tests needed more than nine servers, and Linux refused the bind.
+(def ^:private pool-ports (atom 18200))
 (defn- next-pool-port [] (swap! pool-ports inc))
 
 (defn- pool-handler [req]
