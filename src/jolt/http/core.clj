@@ -817,6 +817,17 @@
   (or (= "HEAD" (str/upper-case (str method)))
       (= 204 status) (= 304 status) (< 99 status 200)))
 
+(def ^:private idempotent-methods #{"GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE"})
+
+(defn idempotent-method?
+  "Whether a request with `method` may be repeated without asking the caller:
+  RFC 9110 9.2.2's idempotent methods. A POST or PATCH may not. A peer that
+  read one, acted on it and died before answering leaves exactly the trace of a
+  peer that never read it, zero response bytes, so sending it again could run
+  it twice."
+  [method]
+  (contains? idempotent-methods (str/upper-case (str method))))
+
 (defn connection-gone?
   "Whether `t` says the connection went away rather than that the request
   failed: a clean close, a reset, or a broken pipe. A read TIMEOUT is none of

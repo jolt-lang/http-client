@@ -228,8 +228,11 @@ against 1184 ms without.
 A peer can retire a pooled connection between requests and nothing can rule that
 out in advance. Two things cover it: a socket the peer has already closed is
 detected and dropped before it is used, and a reused connection that answers with
-no bytes at all is retried once on a fresh one — a peer that never sent a byte
-never acted on the request, so even a `POST` is safe to retry there.
+no bytes at all is retried once on a fresh one. That retry covers only idempotent
+methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`), as RFC 9110 §9.2.2
+asks. A peer that read a `POST`, acted on it and died before answering leaves the
+same trace as one that never read it, so a `POST` or `PATCH` gets the
+`EOFException` (or `SocketException`) instead of being sent a second time.
 
 The knobs live in `jolt.http.core`, and apply process-wide:
 
