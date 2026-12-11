@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `POST` or `PATCH` is no longer sent a second time when a reused connection closes before any response byte. A server that read the request, acted on it and died before answering leaves the same trace as one that never read it, so only idempotent methods (RFC 9110 §9.2.2) are retried on a fresh connection now. A `POST` gets the `EOFException` or `SocketException` instead.
+
 ## [0.1.13] - 2026-12-06
 
 ### Changed

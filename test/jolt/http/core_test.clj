@@ -9,7 +9,8 @@
             [clojure.string :as str]
             [jolt.http.core :as core]
             [jolt.http.test-server :as srv]
-            [jolt.http.platform]))
+            [jolt.http.platform]
+            [jolt.http-client :as http]))
 
 ;; --- a stream that hands back canned chunks, so framing is testable off-socket
 (defn- canned-stream
@@ -232,7 +233,10 @@
 
 ;; a port per test: these servers hold connections open by design, so one test's
 ;; sockets must not still be established when the next one binds
-(def ^:private pool-ports (atom 18150))
+;; Each pool test takes the next port. The range starts at 18200 so it has a
+;; hundred ports to itself: from 18150 it ran into sse_test's fixed 18160 once
+;; the pool tests needed more than nine servers, and Linux refused the bind.
+(def ^:private pool-ports (atom 18200))
 (defn- next-pool-port [] (swap! pool-ports inc))
 
 (defn- pool-handler [req]
@@ -311,6 +315,55 @@
           ;; first, the one it hung up on, and the retry
           (is (= 3 (:requests @(:stats s))))
           (finally (core/pool-clear!) (srv/stop s)))))))
+
+;; A peer that read a request, acted on it and died before answering looks
+;; exactly like one that retired the socket unread: zero response bytes, then
+;; EOF. RFC 9110 9.2.2 lets a client repeat only an idempotent request on its
+;; own, so the fresh-connection retry is limited to those methods.
+
+(defn- send! [method path body]
+  (let [conn (.openConnection (java.net.URL. (str *pool-base* path)))]
+    (.setRequestMethod conn method)
+    (.setDoOutput conn true)
+    (with-open [out (.getOutputStream conn)] (.write out (.getBytes body "UTF-8")))
+    {:status (.getResponseCode conn)
+     :body (slurp (.getInputStream conn))}))
+
+(defn- with-hangup-server [f]
+  (let [port (next-pool-port)
+        s (srv/start-persistent port hangup-handler)]
+    (core/pool-clear!)
+    (binding [*pool-base* (str "http://localhost:" port)]
+      (try (f s) (finally (core/pool-clear!) (srv/stop s))))))
+
+(deftest a-post-is-not-retried-when-a-reused-connection-goes-quiet
+  (testing "HttpURLConnection"
+    (with-hangup-server
+     (fn [s]
+       (is (= "ok" (:body (get! "/first"))))
+       (is (= 1 (core/pool-count)))
+       (is (thrown? Exception (send! "POST" "/charge" "once")))
+       (is (= 2 (:requests @(:stats s))) "the POST reached the server once"))))
+  (testing "jolt.http-client"
+    (with-hangup-server
+     (fn [s]
+       (is (= "ok" (:body (http/get (str *pool-base* "/first")))))
+       (is (= 1 (core/pool-count)))
+       (is (thrown? Exception (http/post (str *pool-base* "/charge") {:body "once"})))
+       (is (= 2 (:requests @(:stats s))) "the POST reached the server once")))))
+
+(deftest an-idempotent-request-is-still-retried
+  (with-hangup-server
+   (fn [s]
+     (is (= "ok" (:body (get! "/first"))))
+     (is (= "ok" (:body (send! "PUT" "/thing" "same"))) "retried on a fresh connection")
+     (is (= 3 (:requests @(:stats s)))))))
+
+(deftest idempotent-methods
+  (doseq [m ["GET" "HEAD" "OPTIONS" "TRACE" "PUT" "DELETE" "get" "put"]]
+    (is (true? (core/idempotent-method? m)) m))
+  (doseq [m ["POST" "PATCH" "CONNECT" "post" nil]]
+    (is (false? (core/idempotent-method? m)) (str m))))
 
 (defn- typed [cls] (try (core/throw-typed cls "x") (catch Throwable t t)))
 
