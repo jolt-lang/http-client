@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Closing a streamed response body while another thread is reading it wakes the reader with `SocketException` "Socket closed", and the socket is released only once the reader has left it. The reader used to go on polling the old descriptor number and could take the bytes of the next connection opened. Over https the OpenSSL connection was also freed while the reader was using it. Aborting a WebSocket had the same problem.
 - A `POST` or `PATCH` is no longer sent a second time when a reused connection closes before any response byte. A server that read the request, acted on it and died before answering leaves the same trace as one that never read it, so only idempotent methods (RFC 9110 §9.2.2) are retried on a fresh connection now. A `POST` gets the `EOFException` or `SocketException` instead.
 
 ## [0.1.13] - 2026-12-06

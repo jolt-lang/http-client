@@ -58,6 +58,7 @@
 (ffi/defcfn c-getsockopt  "getsockopt"  [:int :int :int :pointer :pointer] :int)
 (ffi/defcfn c-getaddrinfo "getaddrinfo" [:pointer :pointer :pointer :pointer] :int :blocking)
 (ffi/defcfn c-freeaddrinfo "freeaddrinfo" [:pointer] :void)
+(ffi/defcfn c-shutdown "shutdown" [:int :int] :int)
 
 ;; Everything below differs by name or by signature between the two libs, so it
 ;; lives in the taken branch — jolt interns the vars from both at analysis time
@@ -579,3 +580,42 @@
       (finally (ffi/free buf)))))
 
 (defn close [fd] (c-close fd) nil)
+
+;; --- fd lifetime -------------------------------------------------------------
+;; The OS hands a closed fd number to the next socket the process opens, so an
+;; fd closed under a blocked reader leaves it reading someone else's connection.
+;; A use counts who is on the fd. Closing it stops new operations and wakes the
+;; blocked ones, and the last one out releases it.
+
+(def ^:private shut-rdwr 2)
+
+(defn open-use
+  "A use of `fd`. `release!` runs once, when it is closed and nobody is on it."
+  [fd release!]
+  {:fd fd :release! release! :state (atom {:ops 0 :closed? false})})
+
+(defn- leave! [{:keys [state release!]}]
+  (let [{:keys [ops closed?]} (swap! state update :ops dec)]
+    (when (and closed? (zero? ops)) (release!)))
+  nil)
+
+(defn with-use
+  "Calls `f` with the fd kept open. Throws SocketException \"Socket closed\" when
+  the use is closed, before or during the call."
+  [{:keys [state] :as use} f]
+  (let [closed! #(conn-ex "java.net.SocketException" "Socket closed")]
+    (when (:closed? (swap! state (fn [s] (if (:closed? s) s (update s :ops inc)))))
+      (closed!))
+    (try
+      (let [r (try (f) (catch Throwable t (when-not (:closed? @state) (throw t))))]
+        (if (:closed? @state) (closed!) r))
+      (finally (leave! use)))))
+
+(defn close-use!
+  "Closes a use, once. The close counts as an operation, so the fd is still ours
+  when shutdown wakes whoever is blocked on it."
+  [{:keys [fd state] :as use}]
+  (let [[before _] (swap-vals! state (fn [s] (if (:closed? s) s {:ops (inc (:ops s)) :closed? true})))]
+    (when-not (:closed? before)
+      (when (pos? (:ops before)) (c-shutdown fd shut-rdwr))
+      (leave! use))))
