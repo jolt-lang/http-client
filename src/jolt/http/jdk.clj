@@ -760,7 +760,7 @@
         [(tls/tls-wrap-client fd host insecure? ssl) false])
       (let [fd (net/connect (str (:host proxy)) (:port proxy) conn-timeout)]
         (net/set-read-timeout! fd read-timeout)
-        [fd true]))))
+        [(core/socket-stream fd) true]))))
 
 ;; ---------------------------------------------------------------------------
 ;; The exchange

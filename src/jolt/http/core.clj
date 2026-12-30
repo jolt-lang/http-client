@@ -222,7 +222,18 @@
   (let [p (tget url :port)]
     (if (and (number? p) (>= p 0)) p (if (= (tget url :protocol) "https") 443 80))))
 
-;; --- stream abstraction (plain socket fd vs TLS stream table) --------------
+;; --- stream abstraction (plain socket vs TLS stream table) -----------------
+(defn socket-stream
+  "A stream over a plain connected socket, with the same :sock, :read, :write and
+  :close as a TLS stream."
+  [fd]
+  (let [use (net/open-use fd #(net/close fd))]
+    (doto (tt :jolt.http/socket-stream)
+      (tput! :sock fd)
+      (tput! :read (fn [_ _timeout] (net/with-use use #(net/recv-bytes fd))))
+      (tput! :write (fn [self data] (net/with-use use #(net/send-bytes fd data)) self))
+      (tput! :close (fn [& _] (net/close-use! use))))))
+
 (defn s-write [stream data] (if (table? stream) ((tget stream :write) stream data) (net/send-bytes stream data)))
 (defn s-read  [stream timeout] (if (table? stream) ((tget stream :read) stream timeout) (net/recv-bytes stream)))
 (defn s-close [stream] (if (table? stream) ((tget stream :close)) (net/close stream)))
@@ -256,8 +267,7 @@
 (def ^:private pool (atom {}))
 
 (defn- stream-fd
-  "The socket underneath a stream — the fd itself for plaintext, :sock for a TLS
-  stream table."
+  "The socket underneath a stream, which may also be a bare fd."
   [stream]
   (if (table? stream) (tget stream :sock) stream))
 
@@ -359,8 +369,7 @@
     nil))
 
 (defn connect-stream
-  "A connected stream to host:port — a TLS stream when https?, a raw socket fd
-  otherwise. `ssl`, when given, carries the caller's PKCS#12 key/trust stores
+  "A connected stream to host:port, over TLS when https?. `ssl`, when given, carries the caller's PKCS#12 key/trust stores
   (see jolt.http.tls/tls-connect)."
   ([host port https? insecure? read-timeout conn-timeout]
    (connect-stream host port https? insecure? read-timeout conn-timeout nil))
@@ -369,7 +378,7 @@
      (tls/tls-connect host port insecure? read-timeout conn-timeout ssl)
      (let [fd (net/connect (str host) port conn-timeout)]
        (net/set-read-timeout! fd read-timeout)
-       fd))))
+       (socket-stream fd)))))
 
 ;; --- total response deadline ------------------------------------------------
 ;; SO_RCVTIMEO bounds INACTIVITY, not total duration, so a peer that sends one

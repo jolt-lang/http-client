@@ -7,6 +7,7 @@
   (:require [clojure.test :refer [deftest is]]
             [clojure.string :as str]
             [jolt.process :as p]
+            [jolt.http.core :as core]
             [jolt.http.net :as net]
             [jolt.http.tls :as tls]
             [jolt.http.platform :as platform]
@@ -433,3 +434,112 @@
         (is (< 700 elapsed 4000)
             (str "and near the 800ms request timeout, took " elapsed "ms")))
       (finally (reset! (:running srv) false) (net/close (:fd srv))))))
+
+;; --- closing a stream another thread is reading -------------------------------
+;; The fd went back to the OS while the reader was still polling its number, so
+;; the reader ended up on whatever connection was opened next. For https the SSL
+;; was freed under it as well.
+
+(defn- start-silent
+  "Accepts connections and never writes to them. `wrap` turns an accepted fd into
+  the server's end."
+  [port wrap]
+  (let [fd (srv/listen-socket port) running? (atom true) held (atom [])]
+    (future
+      (loop []
+        (let [raw (srv/accept-raw fd)]
+          (if @running?
+            (do (when-not (neg? raw)
+                  (try (swap! held conj (wrap raw)) (catch Throwable _ nil)))
+                (recur))
+            (when-not (neg? raw) (net/close raw))))))
+    {:fd fd :port port :running running? :held held}))
+
+(defn- stop-silent! [{:keys [fd port running held]}]
+  (reset! running false)
+  ;; wakes the accept loop, which a closed listener does not on Linux
+  (try (net/close (net/connect "127.0.0.1" port 1000)) (catch Throwable _ nil))
+  (net/close fd)
+  (doseq [c @held] (try (srv/conn-close c) (catch Throwable _ nil))))
+
+(defn- outcome [f]
+  (try (let [r (f)] (if (bytes? r) [:read (String. r "UTF-8")] r))
+       (catch Throwable t [(str (class t)) (ex-message t)])))
+
+(def ^:private socket-closed ["class java.net.SocketException" "Socket closed"])
+
+(defn- close-under-a-reader
+  "What a reader blocked on a stream gets when the stream is closed from here and
+  `n` connections are opened straight after, each with bytes waiting on it."
+  [srv https? n]
+  (let [st (core/connect-stream "127.0.0.1" (:port srv) https? true 0 5000)
+        reading (promise)
+        got (future (deliver reading true) (outcome #(core/s-read st nil)))
+        others (atom [])]
+    (try
+      @reading
+      (Thread/sleep 300)
+      (core/s-close st)
+      (dotimes [_ n]
+        (let [before (count @(:held srv))]
+          (swap! others conj (net/connect "127.0.0.1" (:port srv) 5000))
+          (when-not https?
+            (loop [i 0]
+              (when (and (= before (count @(:held srv))) (< i 200)) (Thread/sleep 5) (recur (inc i))))
+            (srv/conn-write (peek @(:held srv)) (.getBytes "not yours" "UTF-8")))))
+      [(deref got 3000 :still-reading)
+       (deref (future (outcome #(core/s-read st nil))) 3000 :still-reading)
+       (outcome #(do (core/s-write st (.getBytes "x" "UTF-8")) :written))]
+      (finally (doseq [c @others] (net/close c))))))
+
+(deftest closing-a-stream-wakes-its-reader
+  (let [srv (start-silent 18125 identity)]
+    (try
+      (is (= [socket-closed socket-closed socket-closed] (close-under-a-reader srv false 8)))
+      (finally (stop-silent! srv)))))
+
+(deftest closing-a-tls-stream-wakes-its-reader
+  (let [srv (start-silent 18126 #(tls/tls-wrap-server % cert key))]
+    (try
+      (is (= [socket-closed socket-closed socket-closed] (close-under-a-reader srv true 0)))
+      (finally (stop-silent! srv)))))
+
+(deftest a-stream-is-released-after-its-last-reader-leaves
+  (doseq [[https? port wrap] [[false 18127 identity]
+                              [true 18128 #(tls/tls-wrap-server % cert key)]]]
+    (let [srv (start-silent port wrap)
+          st (core/connect-stream "127.0.0.1" port https? true 0 5000)
+          sock (if (jolt.host/table? st) (jolt.host/ref-get st :sock) st)
+          log (atom [])
+          recv0 net/recv-bytes close0 net/close free0 tls/c-SSL-free]
+      (try
+        (with-redefs [net/recv-bytes (fn [fd] (try (recv0 fd)
+                                                   (finally (when (= fd sock)
+                                                              (Thread/sleep 100)
+                                                              (swap! log conj :left)))))
+                      net/close (fn [fd] (when (= fd sock) (swap! log conj :closed)) (close0 fd))
+                      tls/c-SSL-free (fn [p] (when (and https? (= p (jolt.host/ref-get st :ssl)))
+                                               (swap! log conj :freed))
+                                       (free0 p))]
+          (let [got (future (outcome #(core/s-read st nil)))]
+            (Thread/sleep 300)
+            (doseq [c (doall (repeatedly 4 #(future (core/s-close st))))] @c)
+            (deref got 3000 nil)
+            ;; one TLS read can take several recvs
+            (is (= (if https? [:closed :freed] [:closed]) (drop-while #{:left} @log))
+                (if https? "https" "http"))
+            (is (= :left (first @log)))))
+        (finally (stop-silent! srv))))))
+
+(deftest closing-a-response-body-wakes-its-reader
+  (let [srv (start-silent 18129 (fn [raw]
+                                  (net/recv-bytes raw)
+                                  (net/send-bytes raw (.getBytes "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" "UTF-8"))
+                                  raw))
+        body (:body (http/get "http://127.0.0.1:18129/" {:as :stream}))
+        got (future (outcome #(.read body (byte-array 64))))]
+    (try
+      (Thread/sleep 300)
+      (.close body)
+      (is (= socket-closed (deref got 3000 :still-reading)))
+      (finally (stop-silent! srv)))))

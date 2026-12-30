@@ -234,55 +234,54 @@
   (try (c-SSL-free ssl) (catch Throwable _ nil))
   (when owns-ctx? (try (c-SSL-CTX-free ctx) (catch Throwable _ nil))))
 
+(defn- tls-write [self data]
+  (let [n (alength data) buf (ffi/alloc (max 1 n))]
+    (ffi/write-array buf data)
+    (try
+      (loop [off 0]
+        (when (< off n)
+          (let [wrote (c-SSL-write (jolt.host/ref-get self :ssl) (+ buf off) (- n off))]
+            (flush-out self)
+            (if (pos? wrote)
+              (recur (+ off wrote))
+              (let [err (c-SSL-get-error (jolt.host/ref-get self :ssl) wrote)]
+                (if (or (= err WANT-READ) (= err WANT-WRITE))
+                  (do (feed-in self) (recur off))
+                  (throw (ssl-ex "TLS write failed"))))))))
+      (finally (ffi/free buf)))
+    self))
+
+(defn- tls-read
+  "A decrypted byte-array chunk, or nil at EOF."
+  [self]
+  (when-not (jolt.host/ref-get self :eof)
+    (let [tmp (ffi/alloc chunk-size)]
+      (try
+        (loop []
+          (let [got (c-SSL-read (jolt.host/ref-get self :ssl) tmp chunk-size)]
+            (if (pos? got)
+              (ffi/read-array tmp got)
+              (let [err (c-SSL-get-error (jolt.host/ref-get self :ssl) got)]
+                (cond
+                  (= err WANT-READ) (if (feed-in self) (recur)
+                                        (do (jolt.host/ref-put! self :eof true) nil))
+                  (= err WANT-WRITE) (do (flush-out self) (recur))
+                  :else (do (jolt.host/ref-put! self :eof true) nil))))))
+        (finally (ffi/free tmp))))))
+
 (defn- make-stream [sock ssl ctx rbio wbio owns-ctx?]
   (let [st (jolt.host/tagged-table :jolt/tls-stream)
-        closed? (atom false)]
+        ;; the SSL is freed with the socket, once nobody is inside it
+        use (net/open-use sock (fn []
+                                 (try (c-SSL-shutdown ssl) (catch Throwable _ nil))
+                                 (try (net/close sock) (catch Throwable _ nil))
+                                 (release-ssl! ssl ctx owns-ctx?)))]
     (jolt.host/ref-put! st :sock sock) (jolt.host/ref-put! st :ssl ssl)
     (jolt.host/ref-put! st :ctx ctx) (jolt.host/ref-put! st :rbio rbio)
     (jolt.host/ref-put! st :wbio wbio) (jolt.host/ref-put! st :eof false)
-    (jolt.host/ref-put! st :write
-      (fn [self data]
-        (let [n (alength data) buf (ffi/alloc (max 1 n))]
-          (ffi/write-array buf data)
-          (try
-            (loop [off 0]
-              (when (< off n)
-                (let [wrote (c-SSL-write (jolt.host/ref-get self :ssl) (+ buf off) (- n off))]
-                  (flush-out self)
-                  (if (pos? wrote)
-                    (recur (+ off wrote))
-                    (let [err (c-SSL-get-error (jolt.host/ref-get self :ssl) wrote)]
-                      (if (or (= err WANT-READ) (= err WANT-WRITE))
-                        (do (feed-in self) (recur off))
-                        (throw (ssl-ex "TLS write failed"))))))))
-            (finally (ffi/free buf)))
-          self)))
-    (jolt.host/ref-put! st :read
-      ;; return a decrypted byte-array chunk, or nil at EOF.
-      (fn [self _timeout]
-        (when-not (jolt.host/ref-get self :eof)
-          (let [tmp (ffi/alloc chunk-size)]
-            (try
-              (loop []
-                (let [got (c-SSL-read (jolt.host/ref-get self :ssl) tmp chunk-size)]
-                  (if (pos? got)
-                    (ffi/read-array tmp got)
-                    (let [err (c-SSL-get-error (jolt.host/ref-get self :ssl) got)]
-                      (cond
-                        (= err WANT-READ) (if (feed-in self) (recur)
-                                              (do (jolt.host/ref-put! self :eof true) nil))
-                        (= err WANT-WRITE) (do (flush-out self) (recur))
-                        :else (do (jolt.host/ref-put! self :eof true) nil))))))
-              (finally (ffi/free tmp)))))))
-    ;; Once only: a second close would close whatever fd number had been
-    ;; handed out since and free the SSL twice.
-    (jolt.host/ref-put! st :close
-      (fn [& _]
-        (when (compare-and-set! closed? false true)
-          (try (c-SSL-shutdown ssl) (catch Throwable _ nil))
-          (try (net/close sock) (catch Throwable _ nil))
-          (release-ssl! ssl ctx owns-ctx?))
-        nil))
+    (jolt.host/ref-put! st :write (fn [self data] (net/with-use use #(tls-write self data))))
+    (jolt.host/ref-put! st :read (fn [self _timeout] (net/with-use use #(tls-read self))))
+    (jolt.host/ref-put! st :close (fn [& _] (net/close-use! use)))
     st))
 
 
